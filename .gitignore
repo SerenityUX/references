@@ -1,0 +1,20 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Node
+node_modules/
+
+# Large / generated data — regenerate via the pipeline (scrape -> caption -> embed -> map)
+# (also avoids committing copyrighted film screencaps and derived captions)
+frames/
+*.db
+captions.json
+map_data.json
+eval_results.json
+eval_failures.json
+
+# Logs / OS cruft
+*.log
+.DS_Store
