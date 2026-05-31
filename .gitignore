@@ -15,6 +15,17 @@ map_data.json
 eval_results.json
 eval_failures.json
 
-# Logs / OS cruft
+# Generated eval artifacts
+eval_results.json
+relevance_verdicts.json
+
+# Local-only orchestration scripts (hardcode absolute home paths; not portable)
+overnight.sh
+overnight2.sh
+finish.sh
+run_scrape_when_ready.sh
+
+# Backups / logs / OS cruft
+*.bak
 *.log
 .DS_Store

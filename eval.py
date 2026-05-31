@@ -1,201 +1,161 @@
 #!/usr/bin/env python3
 """
-Phase 5 — Self-evaluation.
+Phase 5 (v2) — Self-eval. The AGENT reads the results and judges relevance.
 
-Runs 100 natural-language prompts (20 each across environment, action, mood,
-lighting/color, composition) through the live /search endpoint, then asks a
-local LLM judge whether the top-5 returned captions are meaningfully relevant.
+Run modes:
+  python eval.py            run 100 prompts through /search?n=12, print readable
+                            results, auto-evaluate DIVERSITY (>=3 films, <=3 per
+                            film), save eval_results.json. Diversity is objective.
+  python eval.py --finalize read eval_results.json + relevance_verdicts.json
+                            (the agent's per-prompt relevance PASS/FAIL) and print
+                            the combined tally:  Relevance: X/100 | Diversity: Y/100
+                            then DONE. if both >= 90.
 
-Spec names llama3 as judge; this machine has gpt-oss:20b pulled (disk-constrained,
-no llama3), so we judge with that. Override with JUDGE_MODEL env var.
-
-Exit/pass: >= 90/100 YES. Prints `Eval result: X/100 passed. DONE.`
+Relevance is assessed by the agent reading the printed captions — not by an LLM.
 """
 import os
 import sys
 import json
-import time
 import urllib.parse
 import urllib.request
 
-import ollama
-
 SERVER = os.environ.get("SERVER", "http://localhost:3000")
-JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "gpt-oss:20b")
-FAIL_LOG = "eval_failures.json"
+RESULTS = "eval_results.json"
+VERDICTS = "relevance_verdicts.json"
 
 PROMPTS = {
-    "environment": [
-        "dark tunnel", "bathhouse exterior at night", "outdoor food market",
-        "muddy riverbank", "overcast cloudy sky", "train moving across water",
-        "grassy green field", "forest path among trees",
-        "flooded railway over the sea", "red arched bridge",
-        "boiler room interior", "traditional Japanese garden",
-        "empty abandoned street", "wide ocean horizon", "stone stairway",
-        "interior wooden hallway", "lantern-lit street at dusk",
-        "a small cottage in the countryside", "rooftop of a large building",
-        "rocky shoreline by the water",
+    "setting": [
+        "foggy cliff", "rice fields at dawn", "cramped workshop", "open ocean",
+        "forest canopy", "mountain village", "grand castle interior",
+        "seaside town", "windswept grassland", "river valley",
+        "snowy landscape", "underground cavern", "flower meadow",
+        "ruined building", "busy street market", "quiet bedroom",
+        "airship or flying machine", "rainy courtyard", "golden wheat field",
+        "lakeside dock",
     ],
     "action": [
-        "character running", "cooking food", "flying through the air",
-        "crowded hallway of people", "a figure standing alone",
-        "eating a meal", "scrubbing or cleaning the floor", "climbing stairs",
-        "two characters talking", "someone crying", "a character bowing",
-        "riding a train", "swimming or moving through water", "holding hands",
-        "working at a counter", "a crowd gathering", "serving or pouring",
-        "walking down a path", "reaching out a hand", "sleeping or resting",
+        "two figures talking", "creature sleeping", "running through rain",
+        "hands at work", "crowd watching", "flying over the land",
+        "cooking a meal", "riding a bicycle", "climbing a steep hill",
+        "reading a letter", "a tense fight", "washing or cleaning",
+        "carrying a heavy load", "two characters embracing", "waving goodbye",
+        "falling through the air", "rowing a boat", "digging or planting",
+        "chasing or being chased", "sitting quietly alone",
     ],
     "mood": [
-        "melancholy and still", "tense confrontation", "wonder and awe",
-        "cozy interior", "eerie and quiet", "joyful and bright",
-        "lonely and isolated", "chaotic and busy", "peaceful and calm",
-        "mysterious atmosphere", "frightening and dark", "warm and inviting",
-        "a sad farewell", "magical and dreamlike", "nervous and uncertain",
-        "serene quiet moment", "overwhelming and crowded",
-        "tender emotional moment", "ominous foreboding", "playful and light",
+        "peaceful solitude", "quiet dread", "childlike wonder",
+        "exhausted determination", "warm reunion", "lonely melancholy",
+        "playful joy", "tense standoff", "serene calm", "eerie unease",
+        "bittersweet farewell", "cozy comfort", "awe and grandeur",
+        "nervous anticipation", "grief and loss", "hopeful new dawn",
+        "mysterious stillness", "chaotic panic", "tender affection",
+        "solemn ritual",
     ],
-    "lighting_color": [
-        "warm golden light", "foggy grey morning", "deep shadow",
-        "bright water reflections", "candlelit room", "blue twilight",
-        "vivid red and orange tones", "soft sunset glow", "glowing neon signs",
-        "dim moonlight", "pale dawn light", "lush green palette",
-        "glowing paper lanterns", "dark silhouettes against light",
-        "cool blue night scene", "steam and mist catching light",
-        "high contrast lighting", "muted earthy colors", "bright daylight",
-        "warm firelight glow",
+    "light": [
+        "late afternoon gold", "flat overcast light", "firelight",
+        "underwater glow", "pre-dawn blue", "harsh noon sun", "candle glow",
+        "moonlit night", "dappled forest light", "stormy grey light",
+        "sunset silhouette", "warm lamplight", "cold blue shadow",
+        "golden hour haze", "glowing neon", "backlit figure",
+        "soft dawn light", "lantern light", "bright snow glare",
+        "dim shadowy interior",
     ],
     "composition": [
-        "wide establishing shot", "close-up of a face",
-        "silhouette against the sky", "overhead view from above",
-        "layered foreground and background", "symmetrical framing",
-        "a lone figure in a vast space", "looking down a long corridor",
-        "reflection in water", "extreme long shot of a landscape",
-        "tight group of characters", "diagonal leading lines",
-        "framed through a doorway", "low angle looking up",
-        "character centered in the frame", "deep perspective into the distance",
-        "crowded busy composition", "negative space around the subject",
-        "profile view of a character", "high vantage point over a town",
+        "tiny figure in vast landscape", "symmetrical interior", "motion blur",
+        "reflection in water", "tight two-shot", "extreme wide shot",
+        "overhead bird's eye view", "close-up of hands",
+        "silhouette against the sky", "deep perspective corridor",
+        "foreground framing", "low angle looking up", "diagonal composition",
+        "centered single subject", "layered depth", "empty negative space",
+        "crowded busy frame", "profile portrait", "over-the-shoulder view",
+        "high vantage over a town",
     ],
 }
 
-JUDGE_TEMPLATE = (
-    'Query: "{query}"\n'
-    "Top 5 results (captions of film frames):\n{caps}\n\n"
-    "Are these results meaningfully relevant to the query? "
-    "Reply on the FIRST line with exactly YES or NO, then one sentence why."
-)
 
-
-def search(query, n=5):
-    url = f"{SERVER}/search?q={urllib.parse.quote(query)}&n={n}"
+def search(query, n=12, diversity=0.5):
+    url = (f"{SERVER}/search?q={urllib.parse.quote(query)}"
+           f"&n={n}&diversity={diversity}")
     for attempt in range(5):
         try:
             with urllib.request.urlopen(url, timeout=60) as r:
                 return json.loads(r.read().decode())
-        except Exception as e:
+        except Exception:
             if attempt == 4:
                 raise
+            import time
             time.sleep(1.5)
 
 
-def parse_verdict(text):
-    t = text.strip()
-    for line in t.splitlines():
-        s = line.strip().upper()
-        if not s:
-            continue
-        # strip leading markdown/punctuation
-        s2 = s.lstrip("*#-> ").replace("**", "")
-        if s2.startswith("YES"):
-            return True
-        if s2.startswith("NO"):
-            return False
-    up = t.upper()
-    yi, ni = up.find("YES"), up.find("NO")
-    if yi == -1:
-        return False
-    if ni == -1:
-        return True
-    return yi < ni
+def diversity_ok(results):
+    films = [r.get("film") for r in results]
+    distinct = set(films)
+    maxc = max((films.count(f) for f in distinct), default=0)
+    return (len(distinct) >= 3 and maxc <= 3), len(distinct), maxc
 
 
-def judge(query, results):
-    caps = "\n".join(
-        f"{i+1}. {r.get('caption','')}" for i, r in enumerate(results[:5])
-    )
-    prompt = JUDGE_TEMPLATE.format(query=query, caps=caps)
-    msg = {"role": "user", "content": prompt}
-    opts = {"temperature": 0.0, "num_predict": 80}
-    # Disable reasoning preamble for cleaner YES/NO (gpt-oss is a thinking model).
-    try:
-        resp = ollama.chat(model=JUDGE_MODEL, messages=[msg],
-                           options=opts, think=False)
-    except TypeError:
-        resp = ollama.chat(model=JUDGE_MODEL, messages=[msg], options=opts)
-    txt = (resp.get("message", {}).get("content") or "").strip()
-    return parse_verdict(txt), txt
-
-
-def main():
-    # confirm server is up
+def run():
     try:
         with urllib.request.urlopen(f"{SERVER}/health", timeout=10) as r:
             h = json.loads(r.read().decode())
-        print(f"Server health: {h.get('status')} "
-              f"({h.get('frame_count')} frames)", flush=True)
+        print(f"Server: {h.get('status')} | {h.get('frame_count')} frames | "
+              f"{len(h.get('films', {}))} films\n", flush=True)
     except Exception as e:
-        print(f"ERROR: server not reachable at {SERVER}: {e}", file=sys.stderr)
+        print(f"ERROR: server unreachable: {e}", file=sys.stderr); sys.exit(1)
+
+    out = []
+    div_pass = 0
+    n_total = 0
+    for cat, qs in PROMPTS.items():
+        for q in qs:
+            n_total += 1
+            results = search(q, 12, 0.5)
+            ok, ndist, maxc = diversity_ok(results)
+            div_pass += ok
+            out.append({"category": cat, "query": q,
+                        "diversity_pass": ok, "n_films": ndist, "max_per_film": maxc,
+                        "results": results})
+            print(f"\n{'='*78}\n[{n_total:3d}] {cat.upper()} :: \"{q}\"   "
+                  f"[films={ndist} maxPerFilm={maxc} diversity={'PASS' if ok else 'FAIL'}]")
+            for j, r in enumerate(results, 1):
+                cap = " ".join(r.get("caption", "").split())
+                print(f"   {j:2d}. ({r.get('film')}) {cap[:120]}")
+    json.dump(out, open(RESULTS, "w"), indent=1, ensure_ascii=False)
+    print(f"\n{'#'*78}")
+    print(f"Diversity (auto): {div_pass}/{n_total}")
+    print(f"Saved {RESULTS}. Agent must now read results and write {VERDICTS}, "
+          f"then run: python eval.py --finalize", flush=True)
+
+
+def finalize():
+    results = json.load(open(RESULTS))
+    if not os.path.exists(VERDICTS):
+        print(f"ERROR: {VERDICTS} not found — agent relevance verdicts required.",
+              file=sys.stderr)
         sys.exit(1)
-
-    passed = 0
-    total = 0
-    failures = []
-    for category, queries in PROMPTS.items():
-        for q in queries:
-            total += 1
-            try:
-                results = search(q, n=5)
-            except Exception as e:
-                print(f"  [{total:3d}] {category:14s} '{q}' -> SEARCH ERROR {e}",
-                      flush=True)
-                failures.append({"category": category, "query": q,
-                                 "error": str(e)})
-                continue
-            ok, reason = False, ""
-            for jattempt in range(3):
-                try:
-                    ok, reason = judge(q, results)
-                    break
-                except Exception as e:
-                    reason = f"judge error: {e}"
-                    time.sleep(2)
-            passed += ok
-            mark = "YES" if ok else "NO "
-            print(f"  [{total:3d}] {mark} | {category:14s} | {q}", flush=True)
-            if not ok:
-                failures.append({
-                    "category": category, "query": q,
-                    "judge": reason[:200],
-                    "top": [{"filename": r.get("filename"),
-                             "score": r.get("score"),
-                             "caption": r.get("caption", "")[:160]}
-                            for r in results[:5]],
-                })
-
-    with open(FAIL_LOG, "w") as f:
-        json.dump(failures, f, indent=2, ensure_ascii=False)
-
-    print(f"\n{'='*50}", flush=True)
-    print(f"Passed {passed}/{total}. Failures logged to {FAIL_LOG} "
-          f"({len(failures)}).", flush=True)
-    if passed >= 90:
-        print(f"Eval result: {passed}/100 passed. DONE.", flush=True)
-        sys.exit(0)
+    verdicts = json.load(open(VERDICTS))  # {query: {pass: bool, reason: str}}
+    rel_pass = div_pass = 0
+    total = len(results)
+    for item in results:
+        q = item["query"]
+        v = verdicts.get(q, {})
+        rp = bool(v.get("pass"))
+        dp = bool(item["diversity_pass"])
+        rel_pass += rp; div_pass += dp
+        mark_r = "PASS" if rp else "FAIL"
+        mark_d = "PASS" if dp else "FAIL"
+        print(f"[{q[:38]:38s}] REL {mark_r} | DIV {mark_d} | {v.get('reason','')[:60]}")
+    print(f"\n{'='*60}")
+    print(f"Relevance: {rel_pass}/{total} | Diversity: {div_pass}/{total}")
+    if rel_pass >= 90 and div_pass >= 90:
+        print("DONE.")
     else:
-        print(f"Eval result: {passed}/100 passed. NOT DONE "
-              "(need >= 90). Inspect eval_failures.json.", flush=True)
+        print(f"NOT DONE — need >=90 on both (rel={rel_pass}, div={div_pass}).")
         sys.exit(1)
 
 
 if __name__ == "__main__":
-    main()
+    if "--finalize" in sys.argv:
+        finalize()
+    else:
+        run()

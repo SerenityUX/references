@@ -1,50 +1,68 @@
 #!/usr/bin/env python3
 """
-Phase 1 — Scrape & Deduplicate.
+Phase 1 (v2) — Scrape the full Studio Ghibli catalog.
 
-Scrapes every paginated gallery page of the Spirited Away screencaps gallery,
-collects the full-resolution frame URLs, downloads a diversity-sampled spread
-across the whole film into ./frames/raw/, then deduplicates with imagehash.phash
-(drop any frame with Hamming distance <= 8 to a previously kept frame) into
-./frames/deduped/.
+For each Ghibli film: walk every paginated gallery page, collect full-resolution
+frame URLs, download a diversity-sampled spread into ./frames/raw/<slug>/, then
+deduplicate with imagehash.phash. Dedup is BOTH within-film and cross-film: a
+single global list of kept hashes is grown as films are processed in order, so a
+frame is kept only if its min Hamming distance to every previously kept frame
+(any film, earlier or same) is > 8. Survivors go to ./frames/deduped/<slug>/.
 
-Idempotent: re-running skips already-downloaded raw frames and rebuilds the
-deduped set from scratch (cheap, deterministic).
+The existing flat Spirited Away deduped frames are migrated into
+./frames/deduped/spirited-away/ first and seed the global hash set, so it counts
+as "already seen" for cross-film dedup.
 
-Pass condition: >= 500 unique frames retained.
+Idempotent: re-running skips already-downloaded raw frames and rebuilds deduped
+sets deterministically.
+
+Pass: >= 10 films, >= 5000 unique frames total. Prints per-film counts.
 """
 import os
 import re
 import sys
 import time
+import shutil
 import concurrent.futures as cf
 
 import requests
 from PIL import Image
 import imagehash
 
-BASE = "https://animationscreencaps.com/spirited-away-2001-2/"
-RAW_DIR = os.path.join("frames", "raw")
-DEDUP_DIR = os.path.join("frames", "deduped")
+# Films processed in catalog order. Spirited Away is migrated from v1, not re-scraped.
+FILMS = [
+    "castle-sky-1986",
+    "nausicaa-of-the-valley-of-the-wind-1984",
+    "my-neighbor-totoro-1988",
+    "kikis-delivery-service-1989",
+    "only-yesterday-1991",
+    "whisper-of-the-heart-1995",
+    "princess-mononoke-1997",
+    "howls-moving-castle-2004",
+    "tales-earthsea-2006",
+    "ponyo-2008",
+    "the-secret-world-of-arrietty-2010",
+    "from-up-on-poppy-hill-2011",
+]
+EXISTING_FILM = "spirited-away"  # already captioned/embedded in v1
 
-# How many raw frames to download (spread evenly across the film). Consecutive
-# frames are near-identical, so we oversample relative to the >=500 target to
-# leave comfortable margin after phash dedup.
-TARGET_RAW = 1800
+RAW = os.path.join("frames", "raw")
+DEDUP = os.path.join("frames", "deduped")
+TARGET_RAW_PER_FILM = 480
 PHASH_THRESHOLD = 8
-DL_WORKERS = 16
-MAX_PAGES = 120  # safety bound; loop stops earlier when pages run out
+DL_WORKERS = 3          # gentle: the CDN rate-limits aggressive bursts
+REQ_DELAY = 0.25        # polite pause between downloads per worker
+MAX_PAGES = 120
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-    "Referer": BASE,
+    "Referer": "https://animationscreencaps.com/",
+    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
 }
-
-# Matches the CDN full-frame URLs and captures the sequential frame number.
 FRAME_RE = re.compile(
-    r"https://caps2\.b-cdn\.net/200/1-spirited-awaybr/full/"
-    r"spirited-awaybr-disneyscreencaps\.com-(\d+)\.jpg"
+    r"https://caps2\.b-cdn\.net/[0-9]+/[^/\"']+/full/[^\"' ]+?-([0-9]+)\.jpg"
 )
 
 
@@ -54,143 +72,183 @@ def session():
     return s
 
 
-def collect_frame_urls(s):
-    """Walk every gallery page, return {frame_number: url} for all frames found."""
+def collect_frame_urls(s, slug):
     frames = {}
-    empty_streak = 0
+    empty = 0
+    base = f"https://animationscreencaps.com/{slug}/"
     for page in range(1, MAX_PAGES + 1):
-        url = BASE if page == 1 else f"{BASE}page/{page}/"
+        url = base if page == 1 else f"{base}page/{page}/"
         try:
             r = s.get(url, timeout=30)
-        except requests.RequestException as e:
-            print(f"  page {page}: request error {e}", flush=True)
-            empty_streak += 1
-            if empty_streak >= 3:
+        except requests.RequestException:
+            empty += 1
+            if empty >= 3:
                 break
             continue
         if r.status_code != 200:
-            print(f"  page {page}: HTTP {r.status_code}", flush=True)
-            empty_streak += 1
-            if empty_streak >= 3:
+            empty += 1
+            if empty >= 3:
                 break
             continue
-        found = {int(n): m.group(0) for m in FRAME_RE.finditer(r.text)
-                 for n in [m.group(1)]}
+        found = {int(m.group(1)): m.group(0) for m in FRAME_RE.finditer(r.text)}
         new = set(found) - set(frames)
         frames.update(found)
-        print(f"  page {page}: {len(found)} frame URLs ({len(new)} new), "
-              f"total {len(frames)}", flush=True)
         if not new:
-            empty_streak += 1
-            if empty_streak >= 2:
+            empty += 1
+            if empty >= 2:
                 break
         else:
-            empty_streak = 0
-        time.sleep(0.2)
+            empty = 0
+        time.sleep(0.15)
     return frames
 
 
-def select_spread(frame_nums, target):
-    """Evenly sample `target` frame numbers across the sorted range for diversity."""
-    nums = sorted(frame_nums)
+def select_spread(nums, target):
+    nums = sorted(nums)
     if len(nums) <= target:
         return nums
     stride = len(nums) / target
     return [nums[int(i * stride)] for i in range(target)]
 
 
-def download_one(s, num, url):
-    dst = os.path.join(RAW_DIR, f"frame_{num:05d}.jpg")
+def download_one(s, slug, num, url):
+    dst = os.path.join(RAW, slug, f"frame_{num:05d}.jpg")
     if os.path.exists(dst) and os.path.getsize(dst) > 1000:
-        return ("skip", dst)
-    for attempt in range(3):
+        return "skip"
+    referer = f"https://animationscreencaps.com/{slug}/"
+    # thread/attempt-unique temp file so concurrent writers never collide
+    import threading
+    tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.part"
+    for attempt in range(6):
         try:
-            r = s.get(url, timeout=40)
+            r = s.get(url, timeout=40, headers={"Referer": referer})
             if r.status_code == 200 and len(r.content) > 1000:
-                tmp = dst + ".part"
                 with open(tmp, "wb") as f:
                     f.write(r.content)
                 os.replace(tmp, dst)
-                return ("ok", dst)
-        except requests.RequestException:
-            time.sleep(0.5 * (attempt + 1))
-    return ("fail", url)
+                time.sleep(REQ_DELAY)
+                return "ok"
+            time.sleep(1.0 + attempt)  # non-200: back off
+        except Exception:
+            time.sleep(1.5 * (attempt + 1))  # reset/timeout/io: longer backoff
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+    return "fail"
 
 
-def download_all(frames, selected):
-    os.makedirs(RAW_DIR, exist_ok=True)
+def download_film(slug):
     s = session()
+    print(f"[{slug}] collecting frame URLs...", flush=True)
+    frames = collect_frame_urls(s, slug)
+    if not frames:
+        print(f"[{slug}] WARNING: no frames found", flush=True)
+        return
+    selected = select_spread(set(frames), TARGET_RAW_PER_FILM)
+    os.makedirs(os.path.join(RAW, slug), exist_ok=True)
+    print(f"[{slug}] {len(frames)} urls -> downloading {len(selected)}", flush=True)
     ok = skip = fail = 0
     with cf.ThreadPoolExecutor(max_workers=DL_WORKERS) as ex:
-        futs = {ex.submit(download_one, s, n, frames[n]): n for n in selected}
-        for i, fut in enumerate(cf.as_completed(futs), 1):
-            status, _ = fut.result()
-            if status == "ok":
-                ok += 1
-            elif status == "skip":
-                skip += 1
-            else:
-                fail += 1
-            if i % 100 == 0:
-                print(f"  downloaded {i}/{len(selected)} "
-                      f"(ok={ok} skip={skip} fail={fail})", flush=True)
-    print(f"Download complete: ok={ok} skip={skip} fail={fail}", flush=True)
+        futs = [ex.submit(download_one, s, slug, n, frames[n]) for n in selected]
+        for fut in cf.as_completed(futs):
+            try:
+                r = fut.result()
+            except Exception as e:
+                r = "fail"
+                print(f"[{slug}] download error: {e}", flush=True)
+            ok += r == "ok"; skip += r == "skip"; fail += r == "fail"
+    print(f"[{slug}] downloaded ok={ok} skip={skip} fail={fail}", flush=True)
 
 
-def deduplicate():
-    """phash dedup: keep a frame only if min Hamming dist to all kept > threshold."""
-    os.makedirs(DEDUP_DIR, exist_ok=True)
-    # clean deduped dir for deterministic rebuild
-    for f in os.listdir(DEDUP_DIR):
-        os.remove(os.path.join(DEDUP_DIR, f))
+def migrate_spirited_away():
+    """Move existing flat deduped frames into deduped/spirited-away/."""
+    dst = os.path.join(DEDUP, EXISTING_FILM)
+    flat = [f for f in os.listdir(DEDUP)
+            if f.endswith(".jpg") and os.path.isfile(os.path.join(DEDUP, f))]
+    if flat:
+        os.makedirs(dst, exist_ok=True)
+        for f in flat:
+            shutil.move(os.path.join(DEDUP, f), os.path.join(dst, f))
+        print(f"migrated {len(flat)} spirited-away frames -> {dst}", flush=True)
 
-    raw_files = sorted(f for f in os.listdir(RAW_DIR) if f.endswith(".jpg"))
-    kept = []  # list of (filename, phash)
-    import shutil
-    for idx, fn in enumerate(raw_files):
-        path = os.path.join(RAW_DIR, fn)
-        try:
-            with Image.open(path) as im:
-                h = imagehash.phash(im)
-        except Exception as e:
-            print(f"  skip unreadable {fn}: {e}", flush=True)
+
+def phash_of(path):
+    try:
+        with Image.open(path) as im:
+            return imagehash.phash(im)
+    except Exception:
+        return None
+
+
+def dedup_all():
+    """Grow one global kept-hash list across films, in order. Spirited Away seeds it."""
+    kept_hashes = []  # global list of imagehash objects
+    counts = {}
+
+    # seed with already-kept spirited-away frames
+    sa_dir = os.path.join(DEDUP, EXISTING_FILM)
+    if os.path.isdir(sa_dir):
+        sa = sorted(f for f in os.listdir(sa_dir) if f.endswith(".jpg"))
+        for f in sa:
+            h = phash_of(os.path.join(sa_dir, f))
+            if h is not None:
+                kept_hashes.append(h)
+        counts[EXISTING_FILM] = len(sa)
+        print(f"[{EXISTING_FILM}] seeded {len(sa)} (kept, pre-existing)", flush=True)
+
+    for slug in FILMS:
+        src = os.path.join(RAW, slug)
+        if not os.path.isdir(src):
+            counts[slug] = 0
             continue
-        dup = any((h - kh) <= PHASH_THRESHOLD for _, kh in kept)
-        if not dup:
-            kept.append((fn, h))
-            shutil.copy2(path, os.path.join(DEDUP_DIR, fn))
-        if (idx + 1) % 200 == 0:
-            print(f"  dedup scanned {idx+1}/{len(raw_files)}, kept {len(kept)}",
-                  flush=True)
-    return len(kept), len(raw_files)
+        out = os.path.join(DEDUP, slug)
+        os.makedirs(out, exist_ok=True)
+        for f in os.listdir(out):
+            os.remove(os.path.join(out, f))
+        raw_files = sorted(f for f in os.listdir(src) if f.endswith(".jpg"))
+        kept = 0
+        for fn in raw_files:
+            h = phash_of(os.path.join(src, fn))
+            if h is None:
+                continue
+            if any((h - kh) <= PHASH_THRESHOLD for kh in kept_hashes):
+                continue
+            kept_hashes.append(h)
+            shutil.copy2(os.path.join(src, fn), os.path.join(out, fn))
+            kept += 1
+        counts[slug] = kept
+        print(f"[{slug}] kept {kept}/{len(raw_files)} (global pool now "
+              f"{len(kept_hashes)})", flush=True)
+    return counts
 
 
 def main():
-    os.makedirs(RAW_DIR, exist_ok=True)
-    print("== Collecting frame URLs across all gallery pages ==", flush=True)
-    s = session()
-    frames = collect_frame_urls(s)
-    if not frames:
-        print("ERROR: no frame URLs found.", file=sys.stderr)
-        sys.exit(1)
-    print(f"Found {len(frames)} total frame URLs "
-          f"(range {min(frames)}..{max(frames)})", flush=True)
+    os.makedirs(RAW, exist_ok=True)
+    os.makedirs(DEDUP, exist_ok=True)
+    migrate_spirited_away()
 
-    selected = select_spread(set(frames), TARGET_RAW)
-    print(f"Selected {len(selected)} frames (even spread) to download", flush=True)
-    print("== Downloading ==", flush=True)
-    download_all(frames, selected)
+    print("== Downloading films ==", flush=True)
+    for slug in FILMS:
+        download_film(slug)
 
-    print("== Deduplicating (phash, threshold "
-          f"<= {PHASH_THRESHOLD}) ==", flush=True)
-    kept, total = deduplicate()
-    print(f"\nRaw frames: {total}", flush=True)
-    print(f"Unique frames retained: {kept}", flush=True)
-    if kept >= 500:
-        print(f"PHASE 1 PASS: {kept} >= 500 unique frames.", flush=True)
-    else:
-        print(f"PHASE 1 FAIL: {kept} < 500 unique frames. "
-              "Increase TARGET_RAW and re-run.", flush=True)
+    print("\n== Deduplicating (within + cross-film, phash <= "
+          f"{PHASH_THRESHOLD}) ==", flush=True)
+    counts = dedup_all()
+
+    total = sum(counts.values())
+    print("\n==== PER-FILM UNIQUE COUNTS ====", flush=True)
+    for slug, c in counts.items():
+        print(f"  {slug:42s} {c}", flush=True)
+    n_films = len([c for c in counts.values() if c > 0])
+    print(f"\nFilms with frames: {n_films}", flush=True)
+    print(f"Total unique frames: {total}", flush=True)
+    ok = n_films >= 10 and total >= 5000
+    print(f"PHASE 1 {'PASS' if ok else 'FAIL'}: "
+          f"{n_films} films (>=10), {total} unique frames (>=5000).", flush=True)
+    if not ok:
         sys.exit(2)
 
 
